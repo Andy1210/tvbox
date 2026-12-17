@@ -208,6 +208,74 @@ test("a tile's `ready` is appLaunchable, so HOME and the media_player cannot dri
   assert.equal(appinfo.appTiles()[0].ready, false);
 });
 
+test("appTiles checks deps, install state, and switches once per app rather than duplicating work for ready", () => {
+  const m = ready("ha", {
+    install: { source: { url: "x" } },
+    runtime: { serve: "remote", urlConfig: "homeassistant" },
+    switches: [
+      { key: "a", label: "A", default: true },
+      { key: "b", label: "B" },
+    ],
+  });
+  const calls = { appDeps: 0, isInstalled: 0, isInstalling: 0, appConfig: 0, appSwitches: 0, isPluginLoaded: 0 };
+  appinfo.init({
+    apps: {
+      getManifests: () => [m],
+      manifestById: (id) => (id === m.id ? m : null),
+      appDeps: () => {
+        calls.appDeps++;
+        return { depsOk: true, missing: [], installable: false };
+      },
+      isInstalled: () => {
+        calls.isInstalled++;
+        return true;
+      },
+    },
+    config: {
+      appSwitches: () => {
+        calls.appSwitches++;
+        return { b: true };
+      },
+      appConfig: () => {
+        calls.appConfig++;
+        return { baseUrl: "http://ha.local" };
+      },
+    },
+    maintenance: {
+      isInstalling: () => {
+        calls.isInstalling++;
+        return false;
+      },
+      progressFor: () => null,
+    },
+    isPluginLoaded: () => {
+      calls.isPluginLoaded++;
+      return true;
+    },
+    hasWindow: () => false,
+    nativeAppId: () => null,
+    foregroundId: () => null,
+  });
+  const tiles = appinfo.appTiles();
+  assert.deepEqual(calls, {
+    appDeps: 1,
+    isInstalled: 1,
+    isInstalling: 1,
+    appConfig: 1,
+    appSwitches: 1,
+    isPluginLoaded: 1,
+  });
+  assert.equal(tiles[0].ready, true);
+  assert.deepEqual(
+    tiles[0].switches.map((s) => [s.key, s.on, s.available]),
+    [
+      ["a", true, true],
+      ["b", true, true],
+    ],
+  );
+  assert.equal(tiles[0].ready, appinfo.appLaunchable(m));
+});
+
 test("a manifest with no switches and no pairing reports neither, rather than empty lists", () => {
   box({ manifests: [ready("a")] });
   const t = appinfo.appTiles()[0];

@@ -259,6 +259,57 @@ test("the config fan-out names the sections that moved, and only those", () => {
   assert.deepStrictEqual(told, [], "a save that changed nothing invalidates nothing");
 });
 
+test("a multi-section config save writes config.json once and runs side effects after commit", () => {
+  const fsutil = require("./fsutil");
+  const config = require("./config");
+  const realWrite = fsutil.writeFileAtomic;
+  let writes = 0;
+  fsutil.writeFileAtomic = (...args) => {
+    writes++;
+    return realWrite(...args);
+  };
+  const events = [];
+  let diskAtReload = null;
+  const ctx = fakeCtx({
+    applyMqttConfig: () => events.push("mqtt"),
+    remoteBridgeCmd: (cmd) => {
+      events.push("bridge:" + cmd);
+      diskAtReload = JSON.parse(fs.readFileSync(config.FILE, "utf8"));
+    },
+    publishIrDiscovery: () => events.push("ir-discovery"),
+    emitConfigChange: (s) => events.push("emit:" + s.join(",")),
+  });
+  try {
+    const res = fakeRes();
+    routes.post(
+      "/tvbox/api/config",
+      {
+        ui: { hourFormat: "24" },
+        player: { audioLang: "eng" },
+        remote: { power: "ignore" },
+        ir: { backend: "firetv", firetv: { mac: "7C:ED:C6:12:E6:3C", actions: { tv_power: "tv:Power" } } },
+        apps: { background: false },
+      },
+      res,
+      ctx,
+    );
+    assert.strictEqual(jsonOf(res).ok, true);
+    assert.strictEqual(writes, 1, "all sections coalesce into one atomic write");
+    assert.ok(diskAtReload, "remote bridge was reloaded");
+    assert.strictEqual(diskAtReload.remote.power, "ignore", "remote config already on disk when bridge reloads");
+    assert.strictEqual(diskAtReload.ir.backend, "firetv", "ir config already on disk when bridge reloads");
+    assert.deepStrictEqual(
+      events.filter((e) => e === "bridge:reload"),
+      ["bridge:reload"],
+      "bridge reloads once even when both remote and ir changed together",
+    );
+    assert.ok(events.includes("ir-discovery"));
+    assert.strictEqual(events[events.length - 1], "emit:ui,player,remote,ir,apps");
+  } finally {
+    fsutil.writeFileAtomic = realWrite;
+  }
+});
+
 test("the wifi radio is never turned off by a malformed body", async () => {
   // `data.on === true` would read a missing field, the string "false" and a JSON
   // null body as "turn it off" - the one direction that can take the box off the

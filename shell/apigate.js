@@ -169,9 +169,15 @@ function decide(c) {
       // is needed while no PIN is set).
       const parental = c.body && c.body.parental;
       if (parental && typeof parental === "object") {
-        const now = Array.isArray(c.lockedGroups) ? c.lockedGroups : [];
-        const next = Array.isArray(parental.lockedGroups) ? parental.lockedGroups : null;
-        const shrinks = "lockedGroups" in parental && (!next || now.some((g) => !next.includes(g)));
+        let shrinks = false;
+        if ("lockedGroups" in parental) {
+          // Resolved lazily so main.js can hand in config.lockedGroups instead of
+          // evaluating it on every HTTP request to :8097.
+          const raw = typeof c.lockedGroups === "function" ? c.lockedGroups() : c.lockedGroups;
+          const now = Array.isArray(raw) ? raw : [];
+          const next = Array.isArray(parental.lockedGroups) ? parental.lockedGroups : null;
+          shrinks = !next || now.some((g) => !next.includes(g));
+        }
         if ("pin" in parental || "requirePin" in parental || shrinks) {
           const ok = typeof c.parentalPinOk === "function" && c.parentalPinOk(parental.currentPin);
           if (!ok) return "parental pin required";
