@@ -267,3 +267,145 @@ test("an app's wrong PINs lock that app, not the owner's PIN pad", () => {
   config.setParental({ pin: "" });
   config._pinLimitForTest.by.clear();
 });
+
+// ---- caching, isolation, no-op skip, and atomic batching ---------------------------
+test("warm reads hit the stat-validated cache, and external changes invalidate it immediately", () => {
+  const fsutil = require("./fsutil");
+  config.setUi({ hourFormat: "24", locale: "en" });
+  config.setParental({ lockedGroups: ["adult"] });
+
+  const realRead = fsutil.readJsonGuarded;
+  let diskReads = 0;
+  fsutil.readJsonGuarded = (...args) => {
+    diskReads++;
+    return realRead(...args);
+  };
+  try {
+    // Repeated reads across getters must not re-open or re-parse config.json.
+    for (let i = 0; i < 10; i++) {
+      assert.strictEqual(config.publicConfig().ui.hourFormat, "24");
+      assert.strictEqual(config.uiLocale(), "en");
+      assert.deepStrictEqual(config.lockedGroups(), ["adult"]);
+      assert.deepStrictEqual(config.rawPhoneRemote(), {});
+    }
+    assert.strictEqual(diskReads, 0, "warm reads must stay in memory");
+
+    // External atomic rename (different inode) invalidates on the very next read.
+    const next = JSON.parse(fs.readFileSync(FILE, "utf8"));
+    next.ui.hourFormat = "12";
+    next.ui.locale = "hu";
+    fsutil.writeJsonAtomic(FILE, next, { mode: 0o600 });
+    assert.strictEqual(config.publicConfig().ui.hourFormat, "12");
+    assert.strictEqual(config.uiLocale(), "hu");
+    assert.strictEqual(diskReads, 1, "one reload after external atomic replace");
+
+    // External deletion resets to defaults cleanly without throwing.
+    fs.unlinkSync(FILE);
+    assert.strictEqual(config.publicConfig().ui.hourFormat, "auto");
+    assert.strictEqual(config.uiLocale(), "");
+  } finally {
+    fsutil.readJsonGuarded = realRead;
+  }
+});
+
+test("mutating objects returned by getters or setters cannot corrupt the cache", () => {
+  config.setParental({ lockedGroups: ["adult"] });
+  config.setAppConfig("plex", { baseUrl: "http://plex.local" });
+  config.setAppSwitch("youtube", "cast", true);
+  const pr = config.setPhoneRemote({ enabled: true, phones: [{ id: "p1", key: "k1" }] });
+  pr.enabled = false;
+  pr.phones.push({ id: "evil", key: "bad" });
+
+  config.lockedGroups().push("injected");
+  config.publicConfig().parental.lockedGroups.push("injected2");
+  config.appConfig("plex").baseUrl = "http://evil.invalid";
+  config.appSwitches("youtube").cast = false;
+  config.rawPhoneRemote().enabled = false;
+
+  assert.deepStrictEqual(config.lockedGroups(), ["adult"]);
+  assert.deepStrictEqual(config.publicConfig().parental.lockedGroups, ["adult"]);
+  assert.strictEqual(config.appConfig("plex").baseUrl, "http://plex.local");
+  assert.strictEqual(config.appSwitches("youtube").cast, true);
+  assert.strictEqual(config.rawPhoneRemote().enabled, true);
+  assert.strictEqual(config.rawPhoneRemote().phones.length, 1);
+});
+
+test("saving an unchanged value skips rewriting and fsyncing disk", () => {
+  const fsutil = require("./fsutil");
+  config.setBluetooth({ disableErtm: false });
+  config.setUi({ hourFormat: "24" });
+
+  const realWrite = fsutil.writeFileAtomic;
+  let writes = 0;
+  fsutil.writeFileAtomic = (...args) => {
+    writes++;
+    return realWrite(...args);
+  };
+  try {
+    config.setBluetooth({ disableErtm: false });
+    config.setBluetooth({ disableErtm: "junk" });
+    config.setUi({ hourFormat: "24" });
+    assert.strictEqual(writes, 0, "no disk write when serialized config is unchanged");
+
+    config.setUi({ hourFormat: "12" });
+    assert.strictEqual(writes, 1, "an actual change writes once");
+  } finally {
+    fsutil.writeFileAtomic = realWrite;
+  }
+});
+
+test("batch coalesces multi-section writes into one atomic write and rolls back on error", () => {
+  const fsutil = require("./fsutil");
+  config.setUi({ hourFormat: "auto", locale: "en" });
+
+  const realWrite = fsutil.writeFileAtomic;
+  let writes = 0;
+  fsutil.writeFileAtomic = (...args) => {
+    writes++;
+    return realWrite(...args);
+  };
+  try {
+    // 4 setters inside one batch -> read-your-own-writes inside, 1 atomic flush at exit.
+    config.batch(() => {
+      config.setUi({ hourFormat: "24", locale: "hu" });
+      config.setPlayer({ audioLang: "hun", subLang: "eng" });
+      config.setWifi({ country: "HU" });
+      config.setApps({ background: false });
+      assert.strictEqual(config.uiLocale(), "hu", "reads inside batch see uncommitted edits");
+      assert.strictEqual(config.rawPlayer().audioLang, "hun");
+      assert.strictEqual(writes, 0, "no flush before the batch finishes");
+    });
+    assert.strictEqual(writes, 1, "one atomic write for all four sections");
+    const onDisk = JSON.parse(fs.readFileSync(FILE, "utf8"));
+    assert.strictEqual(onDisk.ui.hourFormat, "24");
+    assert.strictEqual(onDisk.player.audioLang, "hun");
+    assert.strictEqual(onDisk.wifi.country, "HU");
+    assert.strictEqual(onDisk.apps.background, false);
+
+    // An exception mid-batch leaves both disk and memory untouched.
+    assert.throws(() => {
+      config.batch(() => {
+        config.setUi({ hourFormat: "12" });
+        throw new Error("boom");
+      });
+    }, /boom/);
+    assert.strictEqual(writes, 1, "aborted batch does not write disk");
+    assert.strictEqual(config.publicConfig().ui.hourFormat, "24", "aborted batch does not taint cache");
+
+    // A caught error inside a nested batch rolls back only the inner draft.
+    config.batch(() => {
+      config.setPlayer({ subLang: "deu" });
+      assert.throws(() => {
+        config.batch(() => {
+          config.setPlayer({ subLang: "fra" });
+          throw new Error("inner");
+        });
+      }, /inner/);
+      assert.strictEqual(config.rawPlayer().subLang, "deu");
+    });
+    assert.strictEqual(writes, 2);
+    assert.strictEqual(config.rawPlayer().subLang, "deu");
+  } finally {
+    fsutil.writeFileAtomic = realWrite;
+  }
+});

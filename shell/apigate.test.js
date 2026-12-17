@@ -246,6 +246,37 @@ test("an app may add to the parental lock, but taking a group off needs the PIN"
   assert.strictEqual(write({ lockedGroups: [], currentPin: "4321" }), null, "with the PIN it may");
 });
 
+test("lazy lockedGroups is only resolved when an app writes parental.lockedGroups", () => {
+  let calls = 0;
+  const lockedGroups = () => {
+    calls++;
+    return ["adult", "news"];
+  };
+  const base = { caps: ["config"], lockedGroups, parentalPinOk: (p) => p === "4321" };
+  assert.strictEqual(decide(launcher, "GET", "/tvbox/api/apps", base), null);
+  assert.strictEqual(decide(unknown, "GET", "/tvbox/index.html", base), null);
+  assert.strictEqual(decide(app("livetv"), "GET", "/tvbox/api/config", base), null);
+  assert.strictEqual(
+    decide(app("livetv"), "POST", "/tvbox/api/config", { ...base, body: { iptv: { mode: "m3u" } } }),
+    null,
+  );
+  assert.ok(decide(app("livetv"), "POST", "/tvbox/api/config", { ...base, body: { parental: { pin: "" } } }));
+  assert.strictEqual(calls, 0, "never evaluated outside parental.lockedGroups writes");
+
+  assert.ok(
+    decide(app("livetv"), "POST", "/tvbox/api/config", { ...base, body: { parental: { lockedGroups: ["adult"] } } }),
+  );
+  assert.strictEqual(calls, 1, "evaluated once when checking whether a group is being removed");
+  assert.strictEqual(
+    decide(app("livetv"), "POST", "/tvbox/api/config", {
+      ...base,
+      body: { parental: { lockedGroups: ["adult", "news", "sport"] } },
+    }),
+    null,
+  );
+  assert.strictEqual(calls, 2);
+});
+
 test("the box's own LAN address written as IPv4-mapped IPv6 is still the box", () => {
   const os = require("os");
   let ip = null;

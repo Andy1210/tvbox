@@ -38,16 +38,28 @@ function init(d) {
  * media_player offers. A source that HOME would refuse to open must not be
  * offered there either.
  */
-function appLaunchable(m) {
-  const { depsOk } = deps.apps.appDeps(m);
-  const installable = !!(m.install && m.install.source);
+function launchableFrom(m, state) {
   return (
     m.status === "ready" &&
-    depsOk &&
-    isConfigured(m) &&
-    !deps.maintenance.isInstalling(m.id) &&
-    (!installable || deps.apps.isInstalled(m.id))
+    state.depsOk &&
+    state.configured &&
+    !state.installing &&
+    (!state.installable || state.installed)
   );
+}
+
+function appLaunchable(m) {
+  if (m.status !== "ready") return false;
+  const { depsOk } = deps.apps.appDeps(m);
+  if (!depsOk) return false;
+  const installable = !!(m.install && m.install.source);
+  return launchableFrom(m, {
+    depsOk,
+    configured: isConfigured(m),
+    installing: deps.maintenance.isInstalling(m.id),
+    installable,
+    installed: installable && deps.apps.isInstalled(m.id),
+  });
 }
 
 // A remote web-app whose URL comes from config (runtime.urlConfig) is only
@@ -63,14 +75,17 @@ function isConfigured(m) {
 // else the manifest's own default. An undeclared key is off, and so is a declared
 // one whose manifest does not ask for `default: true` - a switch that appears with
 // a release must never turn something on by appearing.
-function switchValue(m, key) {
-  const decl = (Array.isArray(m.switches) ? m.switches : []).find((s) => s && s.key === key);
-  if (!decl) return false;
-  const stored = deps.config.appSwitches(m.id);
+function switchOn(decl, stored) {
   // Own property only: `in` walks the prototype chain, so a key that happens to
   // name something every object has would read as stored - and truthy - whatever
   // the box has actually saved.
-  return Object.prototype.hasOwnProperty.call(stored, key) ? !!stored[key] : decl.default === true;
+  return Object.prototype.hasOwnProperty.call(stored, decl.key) ? !!stored[decl.key] : decl.default === true;
+}
+
+function switchValue(m, key) {
+  const decl = (Array.isArray(m.switches) ? m.switches : []).find((s) => s && s.key === key);
+  if (!decl) return false;
+  return switchOn(decl, deps.config.appSwitches(m.id));
 }
 
 // Is this app running? Per app KIND, the same distinction HOME's tiles make: a
@@ -91,6 +106,12 @@ function appTiles() {
     // provisioned from the UI without root (e.g. Plex). installed = its bundle is
     // present. A webclient with installable && !installed needs a one-tap install.
     const installable = !!(m.install && m.install.source);
+    const installed = deps.apps.isInstalled(m.id);
+    const installing = deps.maintenance.isInstalling(m.id);
+    const configured = isConfigured(m);
+    const hasSwitches = Array.isArray(m.switches);
+    const storedSwitches = hasSwitches && m.switches.length ? deps.config.appSwitches(m.id) : null;
+    const pluginLoaded = hasSwitches && m.switches.length ? deps.isPluginLoaded(m.id) : false;
     return {
       id: m.id,
       name: m.name,
@@ -117,23 +138,24 @@ function appTiles() {
       // that threw, a press would write config and change nothing. Still LISTED
       // though - hiding it leaves somebody following release notes with no trace of a
       // setting that is supposed to exist; the launcher shows it as unavailable.
-      switches: Array.isArray(m.switches)
+      switches: hasSwitches
         ? m.switches.map((s) => ({
             key: s.key,
             label: s.label,
             hint: s.hint,
-            on: switchValue(m, s.key),
-            available: deps.isPluginLoaded(m.id),
+            on: switchOn(s, storedSwitches),
+            available: pluginLoaded,
           }))
         : undefined,
       depsOk,
       missing,
       depsInstallable, // every missing binary is a no-root download dep -> UI-installable (no CLI)
       installable,
-      installed: deps.apps.isInstalled(m.id),
-      installing: deps.maintenance.isInstalling(m.id),
-      configured: isConfigured(m),
-      ready: appLaunchable(m), // see appLaunchable: the one definition HOME and HA share
+      installed,
+      installing,
+      configured,
+      // see appLaunchable: the one definition HOME and HA share
+      ready: launchableFrom(m, { depsOk, configured, installing, installable, installed }),
       progress: deps.maintenance.progressFor(m.id) || null,
     };
   });

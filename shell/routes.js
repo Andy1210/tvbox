@@ -48,75 +48,78 @@ function post(p, data, res, ctx, caller) {
   if (!data || typeof data !== "object") data = {};
   if (p === "/tvbox/api/config") {
     const changed = [];
-    if (data.iptv) {
-      config.setIptv(data.iptv);
-      changed.push("iptv");
-    }
-    if (data.parental) {
-      config.setParental(data.parental);
-      changed.push("parental");
-    }
-    if (data.spotify) {
-      config.setSpotify(data.spotify);
-      changed.push("spotify");
-    }
-    if (data.ambient) {
-      config.setAmbient(data.ambient);
-      changed.push("ambient");
-    }
-    if (data.update) {
-      // only the two toggles; the feed URL stays box-local. Partial saves must
-      // not clobber the other toggle, so pass through only what was sent.
-      const upd = {};
-      if (data.update.auto !== undefined) upd.auto = data.update.auto !== false;
-      if (data.update.appsAuto !== undefined) upd.appsAuto = data.update.appsAuto !== false;
-      // The staged-rollout role, normalised: anything unknown is "off".
-      if (data.update.canary && typeof data.update.canary === "object") {
-        const prev = canary.settings((config.rawUpdate() || {}).canary);
-        upd.canary = canary.settings({ ...prev, ...data.update.canary });
+    // Coalesce multi-section settings saves into one atomic write + fsync, then
+    // trigger external side effects after config.json is committed on disk.
+    config.batch(() => {
+      if (data.iptv) {
+        config.setIptv(data.iptv);
+        changed.push("iptv");
       }
-      config.setUpdate(upd);
-      changed.push("update");
-    }
-    if (data.ui) {
-      config.setUi(data.ui); // launcher prefs (clock format) - whitelisted in config.js
-      changed.push("ui");
-    }
-    if (data.player) {
-      config.setPlayer(data.player); // mpv track-language defaults - validated in config.js
-      changed.push("player");
-    }
-    if (data.wifi) {
-      config.setWifi(data.wifi); // regulatory country - applied by the root boot unit
-      changed.push("wifi");
-    }
-    if (data.bluetooth) {
-      config.setBluetooth(data.bluetooth); // ERTM off - applied by the root boot unit
-      changed.push("bluetooth");
-    }
-    if (data.mqtt) {
-      config.setMqtt(data.mqtt); // whitelisted/sanitized in config.js; empty host clears = integration off
-      ctx.applyMqttConfig(); // reconnect the bridge to the new broker right away
-      changed.push("mqtt");
-    }
-    if (data.remote) {
-      config.setRemote(data.remote); // per-device button remap (sanitized in config.js)
-      ctx.remoteBridgeCmd("reload"); // tell the bridge to re-read the keymap
-      changed.push("remote");
-    }
-    if (data.ir) {
-      config.setIr(data.ir); // IR blaster backend + action map (sanitized in config.js)
-      ir.applyConfig(); // reconnect the backend right away
-      ctx.remoteBridgeCmd("reload"); // the bridge re-reads whether volume keys go to IR
-      // The HA buttons mirror the action map, and their config topics are retained - so
-      // an action just removed has to be deleted from the broker, not merely left out.
-      ctx.publishIrDiscovery();
-      changed.push("ir");
-    }
-    if (data.apps) {
-      config.setApps(data.apps); // background-apps toggle (whitelisted in config.js)
-      changed.push("apps");
-    }
+      if (data.parental) {
+        config.setParental(data.parental);
+        changed.push("parental");
+      }
+      if (data.spotify) {
+        config.setSpotify(data.spotify);
+        changed.push("spotify");
+      }
+      if (data.ambient) {
+        config.setAmbient(data.ambient);
+        changed.push("ambient");
+      }
+      if (data.update) {
+        // only the two toggles; the feed URL stays box-local. Partial saves must
+        // not clobber the other toggle, so pass through only what was sent.
+        const upd = {};
+        if (data.update.auto !== undefined) upd.auto = data.update.auto !== false;
+        if (data.update.appsAuto !== undefined) upd.appsAuto = data.update.appsAuto !== false;
+        // The staged-rollout role, normalised: anything unknown is "off".
+        if (data.update.canary && typeof data.update.canary === "object") {
+          const prev = canary.settings((config.rawUpdate() || {}).canary);
+          upd.canary = canary.settings({ ...prev, ...data.update.canary });
+        }
+        config.setUpdate(upd);
+        changed.push("update");
+      }
+      if (data.ui) {
+        config.setUi(data.ui); // launcher prefs (clock format) - whitelisted in config.js
+        changed.push("ui");
+      }
+      if (data.player) {
+        config.setPlayer(data.player); // mpv track-language defaults - validated in config.js
+        changed.push("player");
+      }
+      if (data.wifi) {
+        config.setWifi(data.wifi); // regulatory country - applied by the root boot unit
+        changed.push("wifi");
+      }
+      if (data.bluetooth) {
+        config.setBluetooth(data.bluetooth); // ERTM off - applied by the root boot unit
+        changed.push("bluetooth");
+      }
+      if (data.mqtt) {
+        config.setMqtt(data.mqtt); // whitelisted/sanitized in config.js; empty host clears = integration off
+        changed.push("mqtt");
+      }
+      if (data.remote) {
+        config.setRemote(data.remote); // per-device button remap (sanitized in config.js)
+        changed.push("remote");
+      }
+      if (data.ir) {
+        config.setIr(data.ir); // IR blaster backend + action map (sanitized in config.js)
+        changed.push("ir");
+      }
+      if (data.apps) {
+        config.setApps(data.apps); // background-apps toggle (whitelisted in config.js)
+        changed.push("apps");
+      }
+    });
+    if (data.mqtt) ctx.applyMqttConfig(); // reconnect the bridge to the new broker right away
+    if (data.ir) ir.applyConfig(); // reconnect the backend right away
+    if (data.remote || data.ir) ctx.remoteBridgeCmd("reload"); // bridge re-reads keymap / IR volume diversion
+    // The HA buttons mirror the action map, and their config topics are retained - so
+    // an action just removed has to be deleted from the broker, not merely left out.
+    if (data.ir) ctx.publishIrDiscovery();
     ctx.emitConfigChange(changed); // e.g. Live TV drops its channel/EPG cache on a new IPTV source
     return httpserver.jsonRes(res, { ok: true, config: config.publicConfig() });
   }

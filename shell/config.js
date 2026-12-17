@@ -16,23 +16,163 @@ const FILE = path.join(os.homedir(), ".tvbox", "config.json");
 // state would replace the whole store with the one field being changed.
 let unreadable = false;
 
+// Stat-validated in-memory copy of config.json. Every getter in this module is
+// called on hot paths (HTTP gate, phone remote, browse/thumbnails, /api/apps),
+// so re-reading and parsing the file from microSD on every call stalls the
+// Electron main thread. Validating the POSIX stat tuple (dev/ino/size/mode/
+// mtimeNs/ctimeNs) keeps external edits, atomic renames, chmods, and deletions
+// visible immediately without any stale-TTL window.
+let cache = null; // { dev, ino, size, mode, mtimeNs, ctimeNs, value, raw }
+
+// Active write transaction started by batch(). Reads inside a batch see the
+// in-progress draft; writes defer to one atomic flush when the outermost batch
+// exits cleanly (or discard the draft if it throws).
+let batchDepth = 0;
+let batchDraft = null;
+let batchDirty = false;
+
+function clone(v) {
+  return structuredClone(v);
+}
+
+function statFile() {
+  try {
+    return { stat: fs.statSync(FILE, { bigint: true }) };
+  } catch (e) {
+    if (e.code === "ENOENT") return { missing: true };
+    return { error: e };
+  }
+}
+
+function statMatches(entry, st) {
+  return (
+    !!entry &&
+    !!st &&
+    entry.dev === st.dev &&
+    entry.ino === st.ino &&
+    entry.size === st.size &&
+    entry.mode === st.mode &&
+    entry.mtimeNs === st.mtimeNs &&
+    entry.ctimeNs === st.ctimeNs
+  );
+}
+
+function cacheEntry(st, value, raw) {
+  return {
+    dev: st.dev,
+    ino: st.ino,
+    size: st.size,
+    mode: st.mode,
+    mtimeNs: st.mtimeNs,
+    ctimeNs: st.ctimeNs,
+    value,
+    raw,
+  };
+}
+
+// Read-only view of the store (returns the cached object; callers must NOT mutate it).
 function load() {
+  if (batchDepth > 0) return batchDraft;
+  const s = statFile();
+  if (s.missing) {
+    cache = null;
+    unreadable = false;
+    return {};
+  }
+  if (s.error) {
+    cache = null;
+    unreadable = true;
+    console.warn("[config] config.json unreadable:", s.error.code || s.error.message);
+    return {};
+  }
+  if (statMatches(cache, s.stat)) return cache.value;
   const r = fsutil.readJsonGuarded(FILE);
   unreadable = !!r.error;
   if (r.corrupt) console.warn("[config] config.json did not parse; kept it as", r.movedTo || "(could not move it)");
   if (r.error) console.warn("[config] config.json unreadable:", r.error.code || r.error.message);
-  return r.value && typeof r.value === "object" ? r.value : {};
+  if (r.error || r.corrupt || r.missing) {
+    cache = null;
+    return {};
+  }
+  const value = r.value && typeof r.value === "object" && !Array.isArray(r.value) ? r.value : {};
+  // Re-stat after reading so the cached tuple matches the bytes we actually parsed
+  // (and leave `raw` null until we write it ourselves, so save() never skips a write
+  // against hand-edited/non-canonical disk bytes).
+  const after = statFile();
+  cache = after.stat ? cacheEntry(after.stat, value, null) : null;
+  return value;
 }
+
+// Mutable copy for setters: inside a batch, mutates the shared draft directly;
+// outside a batch, clones the cached object so failed/aborted writes cannot taint cache.
+function loadForWrite() {
+  if (batchDepth > 0) return batchDraft;
+  return clone(load());
+}
+
 function save(cfg) {
   if (unreadable) throw new Error("config.json is unreadable; refusing to overwrite it");
+  const json = JSON.stringify(cfg, null, 2);
+  if (batchDepth > 0) {
+    // Round-trip through JSON just like a disk write so reads inside the batch
+    // see the exact stored shape (no undefined keys or shared caller references).
+    batchDraft = JSON.parse(json);
+    batchDirty = true;
+    return;
+  }
+  // Skip rewriting + double-fsyncing microSD when we already wrote these exact
+  // bytes, the file on disk still matches our cached stat, and its mode is 0600.
+  if (cache && cache.raw === json && (process.platform === "win32" || (cache.mode & 0o777n) === 0o600n)) {
+    const cur = statFile();
+    if (cur.stat && statMatches(cache, cur.stat)) return;
+  }
   const dir = path.dirname(FILE);
   fs.mkdirSync(dir, { recursive: true });
-  fsutil.writeJsonAtomic(FILE, cfg, { mode: 0o600 });
+  fsutil.writeFileAtomic(FILE, json, { mode: 0o600 });
   try {
     fs.chmodSync(dir, 0o700);
   } catch (e) {
     /* best effort */
   }
+  const st = statFile();
+  cache = st.stat ? cacheEntry(st.stat, JSON.parse(json), json) : null;
+}
+
+// Coalesce multiple setter calls into one read and one atomic write/fsync.
+// Nested calls participate in the outermost transaction; throwing discards any
+// uncommitted draft changes without touching disk or the in-memory cache.
+function batch(fn) {
+  if (batchDepth > 0) {
+    const prevDraft = clone(batchDraft);
+    const prevDirty = batchDirty;
+    batchDepth++;
+    try {
+      return fn();
+    } catch (e) {
+      batchDraft = prevDraft;
+      batchDirty = prevDirty;
+      throw e;
+    } finally {
+      batchDepth--;
+    }
+  }
+  batchDraft = clone(load());
+  batchDirty = false;
+  batchDepth = 1;
+  let result;
+  let ok = false;
+  try {
+    result = fn();
+    ok = true;
+  } finally {
+    const draft = batchDraft;
+    const dirty = batchDirty;
+    batchDepth = 0;
+    batchDraft = null;
+    batchDirty = false;
+    if (ok && dirty) save(draft);
+  }
+  return result;
 }
 function sha(s) {
   return crypto.createHash("sha256").update(String(s)).digest("hex");
@@ -64,7 +204,7 @@ function publicConfig() {
     setup: { done: !!(c.setup && c.setup.done) },
     parental: {
       pinSet: !!(c.parental && c.parental.pinHash),
-      lockedGroups: (c.parental && c.parental.lockedGroups) || [],
+      lockedGroups: (c.parental && Array.isArray(c.parental.lockedGroups) && [...c.parental.lockedGroups]) || [],
       requirePin: !!(c.parental && c.parental.requirePin), // gate installs/sensitive settings in the UI
     },
     spotify: {
@@ -240,13 +380,13 @@ function sanitizeDevices(devices) {
 }
 
 function setIptv(iptv) {
-  const c = load();
+  const c = loadForWrite();
   c.iptv = iptv || {};
   save(c);
 }
 
 function setParental({ pin, lockedGroups, requirePin }) {
-  const c = load();
+  const c = loadForWrite();
   c.parental = c.parental || {};
   if (pin !== undefined) {
     if (pin) {
@@ -314,17 +454,17 @@ function verifyPin(pin, who) {
 /** The groups the lock currently holds, for deciding whether a write removes one. */
 function lockedGroups() {
   const p = load().parental;
-  return (p && Array.isArray(p.lockedGroups) && p.lockedGroups) || [];
+  return (p && Array.isArray(p.lockedGroups) && [...p.lockedGroups]) || [];
 }
 
 // Raw IPTV (incl. credentials) for the Live TV provider only.
 function rawIptv() {
   const iptv = load().iptv;
-  return iptvConfigured(iptv) ? iptv : null;
+  return iptvConfigured(iptv) ? clone(iptv) : null;
 }
 
 function setSpotify(spotify) {
-  const c = load();
+  const c = loadForWrite();
   c.spotify = { ...c.spotify, ...spotify };
   // Same rule as setMqtt's deviceId, for the same reason: a name that only echoes
   // this box's derived default is left unset so the derivation stays live and a
@@ -337,28 +477,30 @@ function setSpotify(spotify) {
 // when the user never chose one, so each box announces itself as itself.
 function rawSpotify() {
   const s = load().spotify;
-  return s ? { ...s, deviceName: s.deviceName || identity.defaultSpotifyName() } : null;
+  return s ? { ...clone(s), deviceName: s.deviceName || identity.defaultSpotifyName() } : null;
 }
 
 // Manual audio default-sink override (node.name). audio-default.sh honors it if
 // the sink is present, else auto-detects; empty/null clears the override.
 function setAudio(audio) {
-  const c = load();
+  const c = loadForWrite();
   c.audio = { ...c.audio, ...audio };
   save(c);
 }
 function rawAudio() {
-  return load().audio || null;
+  const a = load().audio;
+  return a ? clone(a) : null;
 }
 
 // Ambient/screensaver settings (enable, idle timeout, weather city).
 function setAmbient(ambient) {
-  const c = load();
+  const c = loadForWrite();
   c.ambient = { ...c.ambient, ...ambient };
   save(c);
 }
 function rawAmbient() {
-  return load().ambient || null;
+  const a = load().ambient;
+  return a ? clone(a) : null;
 }
 
 // MQTT broker connection (host/port/username/password/deviceId) - the full,
@@ -366,7 +508,7 @@ function rawAmbient() {
 // hand in config.json); the bridge only starts once host AND username are set.
 function rawMqtt() {
   const m = load().mqtt;
-  return m && m.host && m.username ? m : null;
+  return m && m.host && m.username ? clone(m) : null;
 }
 
 // MQTT broker settings from the launcher UI. Whitelisted like setUi: only the
@@ -374,7 +516,7 @@ function rawMqtt() {
 // (integration off). An empty password keeps the stored one, so re-saving the
 // other fields never wipes the secret; a non-empty password replaces it.
 function setMqtt(mqtt) {
-  const c = load();
+  const c = loadForWrite();
   const str = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
   const host = str(mqtt && mqtt.host, 200);
   if (!host) {
@@ -418,19 +560,21 @@ function setMqtt(mqtt) {
 // runtime.urlConfig, e.g. a self-hosted Jellyfin). Kept app-agnostic.
 function appConfig(key) {
   if (!key || !/^[a-z0-9_]+$/i.test(key)) return null;
-  const v = load()[key];
-  return v && typeof v === "object" ? v : null;
+  const c = load();
+  const v = Object.prototype.hasOwnProperty.call(c, key) ? c[key] : null;
+  return v && typeof v === "object" ? clone(v) : null;
 }
 // Onboarding done. Kept here rather than only in the launcher's localStorage,
 // which can read empty through no fault of the user (an Electron instance that
 // lost Chromium's storage lock) and would then walk a configured box through
 // setup again.
 function setSetupDone() {
-  const c = load();
+  const cur = load();
   // Idempotent: the launcher re-confirms this on a start where its own copy went
   // missing, and `at` has to keep saying when onboarding was FINISHED (it is also a
   // pointless disk write otherwise).
-  if (c.setup && c.setup.done) return true;
+  if (cur.setup && cur.setup.done) return true;
+  const c = loadForWrite();
   c.setup = { done: true, at: Date.now() };
   save(c); // save() throws on a real failure; it has no return value
   return true;
@@ -444,7 +588,7 @@ function setSetupDone() {
 // stored, "" clears it. Clearing it stops the server, since it must not serve
 // without one.
 function setFileserver(fileserver) {
-  const c = load();
+  const c = loadForWrite();
   const cur = c.fileserver || {};
   const f = fileserver || {};
   const next = {
@@ -459,7 +603,8 @@ function setFileserver(fileserver) {
   return next;
 }
 function rawFileserver() {
-  return (load() || {}).fileserver || {};
+  const f = (load() || {}).fileserver;
+  return f ? clone(f) : {};
 }
 
 // App shares: the folders installed apps declare (appshares.js), offered read-only
@@ -503,7 +648,7 @@ function issuedOk(x) {
   );
 }
 function setAppshares(appshares) {
-  const c = load();
+  const c = loadForWrite();
   const cur = c.appshares || {};
   const a = appshares || {};
   const next = {
@@ -524,7 +669,8 @@ function setAppshares(appshares) {
   return next;
 }
 function rawAppshares() {
-  return (load() || {}).appshares || {};
+  const a = (load() || {}).appshares;
+  return a ? clone(a) : {};
 }
 
 // Network shares (SMB), the other direction of the same idea: the file server hands
@@ -543,42 +689,44 @@ function rawAppshares() {
 function setKeyboard(kb) {
   const layout = String((kb && kb.layout) || "");
   if (!/^[a-z0-9][a-z0-9,_-]{0,31}$/.test(layout)) return null;
-  const c = load();
+  const c = loadForWrite();
   c.keyboard = { ...c.keyboard, layout };
   save(c);
   return c.keyboard;
 }
 function rawKeyboard() {
-  return load().keyboard || {};
+  const k = load().keyboard;
+  return k ? clone(k) : {};
 }
 
 // The phone remote (phoneremote.js): whether the LAN listener runs at all, and
 // the adopted phones. Raw because each row carries the phone's signing KEY -
 // publicConfig below shows names and times only.
 function setPhoneRemote(patch) {
-  const c = load();
+  const c = loadForWrite();
   c.phoneRemote = { ...c.phoneRemote, ...patch };
   save(c);
   return c.phoneRemote;
 }
 function rawPhoneRemote() {
-  return load().phoneRemote || {};
+  const p = load().phoneRemote;
+  return p ? clone(p) : {};
 }
 
 function setShares(shares) {
-  const c = load();
+  const c = loadForWrite();
   c.shares = (Array.isArray(shares) ? shares : []).slice(0, 32);
   save(c);
   return c.shares;
 }
 function rawShares() {
   const s = (load() || {}).shares;
-  return Array.isArray(s) ? s : [];
+  return Array.isArray(s) ? clone(s) : [];
 }
 
 function setAppConfig(key, val) {
   if (!key || !/^[a-z0-9_]+$/i.test(key)) return false;
-  const c = load();
+  const c = loadForWrite();
   c[key] = { ...(typeof c[key] === "object" ? c[key] : {}), ...val };
   save(c);
   return true;
@@ -598,11 +746,11 @@ const MAX_SWITCHES_PER_APP = 8;
 function appSwitches(id) {
   const all = load().appSwitches;
   if (!all || typeof all !== "object") return {};
-  if (id === undefined) return all;
+  if (id === undefined) return clone(all);
   // Own properties only: a lookup for an id that happens to name something every
   // object has would otherwise answer with a function.
   const v = Object.prototype.hasOwnProperty.call(all, id) ? all[id] : null;
-  return v && typeof v === "object" ? v : {};
+  return v && typeof v === "object" ? clone(v) : {};
 }
 // Names that are not properties when assigned to a plain object: `__proto__` sets
 // the prototype instead of a key, and the other two are inherited members a lookup
@@ -614,8 +762,9 @@ const NOT_A_KEY = new Set(["__proto__", "constructor", "prototype"]);
 // anything, which for a switch that opens a socket on the LAN is the same surprise
 // as a default:true would be.
 function clearAppSwitches(id) {
-  const c = load();
-  if (!c.appSwitches || !Object.prototype.hasOwnProperty.call(c.appSwitches, id)) return false;
+  const cur = load();
+  if (!cur.appSwitches || !Object.prototype.hasOwnProperty.call(cur.appSwitches, id)) return false;
+  const c = loadForWrite();
   const all = { ...c.appSwitches };
   delete all[id];
   c.appSwitches = all;
@@ -625,7 +774,7 @@ function clearAppSwitches(id) {
 function setAppSwitch(id, key, on) {
   if (!/^[a-z0-9_-]{1,64}$/.test(String(id || "")) || NOT_A_KEY.has(id)) return false;
   if (!/^[a-z0-9_-]{1,32}$/.test(String(key || "")) || NOT_A_KEY.has(key)) return false;
-  const c = load();
+  const c = loadForWrite();
   const all = c.appSwitches && typeof c.appSwitches === "object" ? { ...c.appSwitches } : {};
   const mine = all[id] && typeof all[id] === "object" ? { ...all[id] } : {};
   if (!(id in all) && Object.keys(all).length >= MAX_SWITCH_APPS) return false;
@@ -645,7 +794,7 @@ function setAppSwitch(id, key, on) {
 // so a config file edited by hand meets the same rule as this form.
 const MAX_STORE_SOURCES = 10;
 function setStore(store) {
-  const c = load();
+  const c = loadForWrite();
   const next = { ...(typeof c.store === "object" && c.store ? c.store : {}) };
   if (store && typeof store.registry === "string") {
     const r = store.registry.trim();
@@ -675,23 +824,25 @@ function setStore(store) {
   return next;
 }
 function rawStore() {
-  return load().store || null;
+  const s = load().store;
+  return s ? clone(s) : null;
 }
 
 // OTA update settings: { auto?: bool, feed?: "<update.json url>" } - feed is a
 // self-host override (updater.js ships the GitHub Releases default).
 function setUpdate(update) {
-  const c = load();
+  const c = loadForWrite();
   c.update = { ...c.update, ...update };
   save(c);
 }
 function rawUpdate() {
-  return load().update || null;
+  const u = load().update;
+  return u ? clone(u) : null;
 }
 
 // Shared-player preferences (mpv --alang/--slang). ISO 639 codes or "".
 function setPlayer(player) {
-  const c = load();
+  const c = loadForWrite();
   const norm = (v) => (typeof v === "string" && /^([a-z]{2,3})?$/.test(v) ? v : undefined);
   const a = norm(player && player.audioLang);
   const su = norm(player && player.subLang);
@@ -703,12 +854,13 @@ function setPlayer(player) {
   save(c);
 }
 function rawPlayer() {
-  return load().player || null;
+  const p = load().player;
+  return p ? clone(p) : null;
 }
 
 // Wi-Fi regulatory country - two uppercase letters or "" (clear).
 function setWifi(wifi) {
-  const c = load();
+  const c = loadForWrite();
   const cc = wifi && typeof wifi.country === "string" ? wifi.country.toUpperCase() : undefined;
   if (cc !== undefined && /^([A-Z]{2})?$/.test(cc)) c.wifi = { ...c.wifi, country: cc };
   // A REAL boolean only - this takes parsed JSON off the HTTP API, and coercing
@@ -717,7 +869,8 @@ function setWifi(wifi) {
   save(c);
 }
 function rawWifi() {
-  return load().wifi || null;
+  const w = load().wifi;
+  return w ? clone(w) : null;
 }
 
 // Bluetooth radio tuning. Only { disableErtm: bool } - the root-side applier
@@ -725,19 +878,20 @@ function rawWifi() {
 // straight off the HTTP API, and coercing would turn the string "false" into a
 // global Bluetooth change nobody asked for.
 function setBluetooth(bluetooth) {
-  const c = load();
+  const c = loadForWrite();
   if (bluetooth && typeof bluetooth.disableErtm === "boolean") {
     c.bluetooth = { ...c.bluetooth, disableErtm: bluetooth.disableErtm };
   }
   save(c);
 }
 function rawBluetooth() {
-  return load().bluetooth || null;
+  const b = load().bluetooth;
+  return b ? clone(b) : null;
 }
 
 // Launcher UI preferences (clock format). Whitelisted so junk can't persist.
 function setUi(ui) {
-  const c = load();
+  const c = loadForWrite();
   const hf = ui && ["auto", "12", "24"].includes(ui.hourFormat) ? ui.hourFormat : undefined;
   const ns = ui && typeof ui.navSounds === "boolean" ? ui.navSounds : undefined;
   const lc =
@@ -761,7 +915,7 @@ function uiLocale() {
 // versa; the renderer sends the FULL devices map when it sends devices. Stored
 // sanitized.
 function setRemote(remote) {
-  const c = load();
+  const c = loadForWrite();
   const cur = c.remote && typeof c.remote === "object" ? c.remote : {};
   const devices = remote && remote.devices !== undefined ? remote.devices : cur.devices;
   const power = remote && remote.power !== undefined ? remote.power : cur.power;
@@ -776,7 +930,8 @@ function setRemote(remote) {
   save(c);
 }
 function rawRemote() {
-  return load().remote || null;
+  const r = load().remote;
+  return r ? clone(r) : null;
 }
 
 // ---- IR blaster (ir.js: TV volume over IR when CEC volume doesn't work) ----
@@ -891,7 +1046,7 @@ function publicIr(ir) {
 // an empty host/url clears that block, an empty secret keeps the stored one,
 // an omitted block stays untouched. Whitelisted like every other section.
 function setIr(ir) {
-  const c = load();
+  const c = loadForWrite();
   const cur = c.ir && typeof c.ir === "object" ? c.ir : {};
   const str = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
   const next = {
@@ -983,7 +1138,8 @@ function setIr(ir) {
 // that builds its own with scripts/ir-index/ points its boxes at it here - the same
 // kind of self-host override as `update.feed`. No setter: nothing in the UI sets it.
 function rawFiretvir() {
-  return load().firetvir || null;
+  const f = load().firetvir;
+  return f ? clone(f) : null;
 }
 
 // Full config (incl. secrets) for ir.js - null unless the SELECTED backend is
@@ -1018,12 +1174,13 @@ function rawIr() {
 // Background-apps behavior (appwindows.js reads it via main.js): only the one
 // whitelisted toggle persists.
 function setApps(a) {
-  const c = load();
+  const c = loadForWrite();
   if (a && typeof a.background === "boolean") c.apps = { ...c.apps, background: a.background };
   save(c);
 }
 function rawApps() {
-  return load().apps || null;
+  const a = load().apps;
+  return a ? clone(a) : null;
 }
 
 // Restore path (backup.js): replace the WHOLE config file with the backup's
@@ -1034,6 +1191,7 @@ function replaceAll(cfg) {
 
 module.exports = {
   FILE,
+  batch,
   setFileserver,
   rawFileserver,
   setAppshares,

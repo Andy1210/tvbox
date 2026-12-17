@@ -699,7 +699,7 @@ function serve() {
         body,
         pairingOwner: pairing.ownerOf,
         foreground: currentAppId,
-        lockedGroups: config.lockedGroups(),
+        lockedGroups: config.lockedGroups,
         parentalPinOk: (pin) =>
           !config.hasPin() || config.verifyPin(String(pin || ""), caller.kind + (caller.id ? ":" + caller.id : "")),
       });
